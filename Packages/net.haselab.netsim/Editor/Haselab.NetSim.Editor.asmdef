@@ -9,7 +9,8 @@
         "VRC.ClientSim.Editor",
         "UdonSharp.Runtime",
         "UdonSharp.Editor",
-        "UnityEngine.UI"
+        "UnityEngine.UI",
+        "UniTask"
     ],
     "includePlatforms": [
         "Editor"

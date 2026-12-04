@@ -156,6 +156,11 @@ Haselab.NetSim.NetSimScenarioRunner.RunWhenReady("sample-world", new Haselab.Net
   写しについては、NetSim は新しいシーンだけを初期化します。
 - 写しの **`VRC_SceneDescriptor`** が元のシーンのものを置き換えないようにします。
 - ClientSim のリモートプレイヤーの **`VRCPlayerApi.GetTrackingData`** は例外を投げるため、NetSim はプレイヤーの位置を返します。
+- リモートプレイヤーの **`VRCPlayerApi.TeleportTo`** も例外を投げるため、NetSim はプレイヤーのオブジェクトを動かし、`NetSim.Teleports` に記録します。
+  **`isInstanceOwner`** も例外を投げるため、「マスターがインスタンスを作った」と答えます。
+- **文字列の読み込み（`VRCStringDownloader.LoadUrl`）**: VRChat では 1 人あたり 5 秒に 1 回までですが、SDK の Editor 用の実装は
+  Editor 全体で 5 秒に 1 回の枠を 1 つしか持たないため、16 人いると 1 人あたり 80 秒に 1 回になります。NetSim はクライアントごとに
+  枠を持たせます（シミュレーション上の時間で数えます。`NetSim.PerClientStringLoadLimit = false` で元の共有の枠に戻せます）。
 
 ### オブジェクトの持ち運び
 

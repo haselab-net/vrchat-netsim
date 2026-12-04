@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2] - 2026-12-04
+
+- No changes; released together with NetSim 0.3.2.
+
 ## [0.3.1] - 2026-11-21
 
 - No changes; released together with NetSim 0.3.1.

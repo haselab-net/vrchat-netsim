@@ -17,6 +17,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
+using Cysharp.Threading.Tasks;
 using HarmonyLib;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -93,6 +95,10 @@ namespace Haselab.NetSim
         static Delegate origProxy;
         static Func<VRCPlayerApi, VRCPlayerApi.TrackingDataType, VRCPlayerApi.TrackingData> origGetTrackingData;
         static Func<VRC_Pickup, VRCPlayerApi> origGetCurrentPlayer;
+        static Func<VRCPlayerApi, bool> origIsInstanceOwnerDelegate;
+        static Action<VRCPlayerApi, Vector3, Quaternion> origTeleportTo;
+        /// <summary>Last TeleportTo of each simulated player (playerId -> position, rotation). ClientSim cannot move remote players.</summary>
+        public static readonly Dictionary<int, (Vector3 pos, Quaternion rot)> Teleports = new Dictionary<int, (Vector3, Quaternion)>();
         static MethodInfo clientSimProxy;
 
         const BindingFlags BF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
@@ -396,6 +402,14 @@ namespace Haselab.NetSim
             nt.GetField("_IsOwner", BF).SetValue(null, (Func<VRCPlayerApi, GameObject, bool>)((p, g) => p != null && HookGetOwner(g)?.playerId == p.playerId));
             nt.GetField("_SetOwner", BF).SetValue(null, (Action<VRCPlayerApi, GameObject>)HookSetOwner);
             fIsMasterDel.SetValue(null, (Func<VRCPlayerApi, bool>)(p => p != null && p.playerId == MasterId));
+            // isInstanceOwner: ClientSim throws for simulated players (they are not in its player manager); fall back to
+            // "the master created the instance" (in VRChat it is whoever created the instance)
+            var fOwnerDel = typeof(VRCPlayerApi).GetField("_isInstanceOwnerDelegate", BF);
+            origIsInstanceOwnerDelegate = (Func<VRCPlayerApi, bool>)fOwnerDel?.GetValue(null);
+            fOwnerDel?.SetValue(null, (Func<VRCPlayerApi, bool>)(p => {
+                try { if (origIsInstanceOwnerDelegate != null) return origIsInstanceOwnerDelegate(p); } catch { }
+                return p != null && p.playerId == MasterId;
+            }));
             pHook.SetValue(null, (Action<UdonBehaviour>)HookRequestSerialization);
             var dt = pProxy.PropertyType;
             pProxy.SetValue(null, Delegate.CreateDelegate(dt, typeof(NetSim).GetMethod(nameof(HookSendNetworkEvent), BF)));
@@ -412,7 +426,19 @@ namespace Haselab.NetSim
                 catch { var pos = Vector3.zero; var rot = Quaternion.identity; try { pos = p.GetPosition(); rot = p.GetRotation(); } catch { } return new VRCPlayerApi.TrackingData(pos + Vector3.up * 1.6f, rot); }
             }));
 
+            // ClientSim remote players cannot be teleported (TeleportTo throws, which halts the calling behaviour):
+            // move the player's object instead and remember where it went (NetSim.Teleports)
+            var fTele = typeof(VRCPlayerApi).GetField("_TeleportTo", BF);
+            origTeleportTo = (Action<VRCPlayerApi, Vector3, Quaternion>)fTele?.GetValue(null);
+            Teleports.Clear();
+            fTele?.SetValue(null, (Action<VRCPlayerApi, Vector3, Quaternion>)((p, pos, rot) => {
+                if (p != null) Teleports[p.playerId] = (pos, rot);
+                try { origTeleportTo(p, pos, rot); }
+                catch { try { if (p != null && p.gameObject != null) p.gameObject.transform.SetPositionAndRotation(pos, rot); } catch { } }
+            }));
+
             harmony = new Harmony("net.haselab.netsim");
+            PatchStringLoading();
             var target = typeof(UdonBehaviour).GetMethod("RunProgram", BF, null, new[] { typeof(uint) }, null);
             harmony.Patch(target,
                 prefix: new HarmonyMethod(typeof(NetSim).GetMethod(nameof(RunProgramPrefix), BF)),
@@ -449,6 +475,8 @@ namespace Haselab.NetSim
             nt.GetField("_IsOwner", BF).SetValue(null, origIsOwner);
             nt.GetField("_SetOwner", BF).SetValue(null, origSetOwner);
             typeof(VRCPlayerApi).GetField("_isMasterDelegate", BF).SetValue(null, origIsMasterDelegate);
+            typeof(VRCPlayerApi).GetField("_isInstanceOwnerDelegate", BF)?.SetValue(null, origIsInstanceOwnerDelegate);
+            if (origTeleportTo != null) typeof(VRCPlayerApi).GetField("_TeleportTo", BF)?.SetValue(null, origTeleportTo);
             typeof(UdonBehaviour).GetProperty("RequestSerializationHook", BF).SetValue(null, origRsHook);
             typeof(NetworkCalling).GetProperty("SendCustomNetworkEventProxy", BF).SetValue(null, origProxy);
             if (origGetTrackingData != null) typeof(VRCPlayerApi).GetField("_GetTrackingData", BF).SetValue(null, origGetTrackingData);
@@ -456,6 +484,90 @@ namespace Haselab.NetSim
             foreach (var cr in carries.Values.ToList()) EndCarry(cr, false, "stop");
             harmony?.UnpatchAll("net.haselab.netsim");
             foreach (var c in Clients) if (c.player != null) c.player.isLocal = c.isOriginal;
+        }
+
+        // ---------------------------------------------------------------- string loading rate limit
+        // VRChat allows one VRCStringDownloader.LoadUrl per 5 s per client. The SDK's emulation keeps one static time stamp
+        // (VRCStringDownload._lastStringRequest) and waits on it in StartAtCorrectTime, so in the editor all simulated
+        // clients share one 5 s slot: with 16 clients each one gets a request every 80 s. While NetSim runs, each client
+        // gets its own slot instead, counted in simulated time so it keeps its ratio to the world's own timers under
+        // timeScale. A request that has waited for its client's slot runs the SDK's own code with the shared slot free.
+        public static float StringLoadDelay = 5f;
+        /// <summary>false: keep the SDK's single 5 s slot shared by all clients (the editor's behaviour before NetSim 0.3.2).</summary>
+        public static bool PerClientStringLoadLimit = true;
+        static readonly Dictionary<int, float> lastStringLoad = new Dictionary<int, float>();
+        static Type tStringDownload; static FieldInfo fLastStringRequest; static PropertyInfo pDownloadBehaviour; static MethodInfo mStartAtCorrectTime;
+        static bool stringLoadPassThrough;
+        public static int StringLoadsDelayed { get; private set; }
+
+        static void PatchStringLoading()
+        {
+            lastStringLoad.Clear(); StringLoadsDelayed = 0;
+            tStringDownload = typeof(VRC.SDK3.StringLoading.VRCStringDownloader).Assembly.GetType("VRC.SDK3.StringLoading.VRCStringDownload");
+            fLastStringRequest = tStringDownload?.GetField("_lastStringRequest", BF);
+            pDownloadBehaviour = tStringDownload?.GetProperty("UdonBehaviour", BF);
+            mStartAtCorrectTime = tStringDownload?.GetMethod("StartAtCorrectTime", BF, null, new[] { typeof(CancellationToken) }, null);
+            if (fLastStringRequest == null || mStartAtCorrectTime == null || mStartAtCorrectTime.ReturnType != typeof(UniTask))
+            {
+                Debug.LogWarning("[NetSim] this VRChat SDK's string loading is not the expected shape; the 5 s limit stays shared by all clients");
+                return;
+            }
+            var d = tStringDownload.GetField("MINIMUM_DELAY_BETWEEN_REQUESTS", BF);
+            try { if (d != null) StringLoadDelay = Convert.ToSingle(d.IsLiteral ? d.GetRawConstantValue() : d.GetValue(null)); } catch { }
+            // the SDK's own wait: UniTask.WaitWhile(() => realtimeSinceStartup - _lastStringRequest < 5), a lambda in the
+            // compiler's closure class. It checks on the next frame, so requests released together would still go one per
+            // 5 s: answer "do not wait" for every request NetSim has released.
+            var waitLambda = tStringDownload.GetNestedTypes(BF).SelectMany(t => t.GetMethods(BF | BindingFlags.DeclaredOnly))
+                .FirstOrDefault(m => m.Name.StartsWith("<StartAtCorrectTime>") && m.ReturnType == typeof(bool) && m.GetParameters().Length == 0);
+            if (waitLambda == null)
+            {
+                Debug.LogWarning("[NetSim] cannot find the SDK's string loading wait; the 5 s limit stays shared by all clients");
+                return;
+            }
+            harmony.Patch(waitLambda, prefix: new HarmonyMethod(typeof(NetSim).GetMethod(nameof(StringLoadWaitPrefix), BF)));
+            harmony.Patch(mStartAtCorrectTime, prefix: new HarmonyMethod(typeof(NetSim).GetMethod(nameof(StartAtCorrectTimePrefix), BF)));
+        }
+
+        static bool StringLoadWaitPrefix(ref bool __result)
+        {
+            if (!Active || !PerClientStringLoadLimit) return true;
+            __result = false;   // NetSim already waited for this client's slot
+            return false;
+        }
+
+        static bool StartAtCorrectTimePrefix(object __instance, CancellationToken cancellationToken, ref UniTask __result)
+        {
+            if (!Active || stringLoadPassThrough || driver == null) return true;
+            if (!PerClientStringLoadLimit) { Count("stringLoad.sent"); return true; }
+            int key = -1;
+            try { if (pDownloadBehaviour?.GetValue(__instance) is Component ub && ub != null) key = ClientOf(ub.gameObject)?.index ?? -1; } catch { }
+            var done = new UniTaskCompletionSource();
+            __result = done.Task;
+            driver.StartCoroutine(StringLoadWhenFree(__instance, key, cancellationToken, done));
+            return false;
+        }
+
+        static System.Collections.IEnumerator StringLoadWhenFree(object download, int key, CancellationToken ct, UniTaskCompletionSource done)
+        {
+            bool waited = false;
+            while (lastStringLoad.TryGetValue(key, out var last) && Time.time - last < StringLoadDelay)
+            {
+                if (ct.IsCancellationRequested || !Active) { done.TrySetCanceled(); yield break; }
+                waited = true;
+                yield return null;
+            }
+            if (waited) StringLoadsDelayed++;
+            lastStringLoad[key] = Time.time;
+            Note($"string load of C{key} goes out{(waited ? " (waited for its 5 s slot)" : "")}");
+            Count("stringLoad.sent");
+            UniTask inner;
+            stringLoadPassThrough = true;
+            try { inner = (UniTask)mStartAtCorrectTime.Invoke(download, new object[] { ct }); }
+            catch (Exception e) { done.TrySetException((e as TargetInvocationException)?.InnerException ?? e); yield break; }
+            finally { stringLoadPassThrough = false; }
+            var aw = inner.GetAwaiter();
+            while (!aw.IsCompleted) yield return null;
+            try { aw.GetResult(); done.TrySetResult(); } catch (Exception e) { done.TrySetException(e); }
         }
 
         // ---------------------------------------------------------------- ownership
