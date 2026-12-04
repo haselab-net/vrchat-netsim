@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.2] - 2026-12-04
+
+Found while using NetSim on a VRChat experiment world (a stroking study with up to 16 participants at once).
+
+- String loading (`VRCStringDownloader.LoadUrl`) is limited per client: one request per 5 s for each client, counted in
+  simulated time. The SDK's editor emulation keeps one 5 s slot for the whole editor, so a world that sends data by
+  string loading was 16 times too slow with 16 clients. `NetSim.PerClientStringLoadLimit = false` restores the shared slot.
+- `VRCPlayerApi.TeleportTo` on a simulated player no longer halts the calling behaviour: the player's object is moved and
+  the call recorded in `NetSim.Teleports`.
+- `VRCPlayerApi.isInstanceOwner` on a simulated player no longer throws: the master is treated as the instance owner.
+
 ## [0.3.1] - 2026-11-21
 
 Fixes found while testing the NetSim window with real mouse input; a [tutorial with screenshots](https://github.com/haselab-net/vrchat-netsim/blob/main/docs/tutorial/README.md) (English / 日本語).

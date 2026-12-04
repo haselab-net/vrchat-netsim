@@ -157,6 +157,11 @@ configuration it ran with, and its totals count dropped messages (`ev.dropped`, 
   additive load. For copies NetSim only initializes the new scene.
 - **`VRC_SceneDescriptor`** of a copy does not replace the original one.
 - **`VRCPlayerApi.GetTrackingData`** of a ClientSim remote player throws; NetSim returns the player's position.
+- **`VRCPlayerApi.TeleportTo`** of a remote player throws; NetSim moves the player's object and records it in `NetSim.Teleports`.
+  **`isInstanceOwner`** of a remote player throws; NetSim answers "the master created the instance".
+- **String loading (`VRCStringDownloader.LoadUrl`)**: VRChat allows one request per 5 s per client, but the SDK's editor
+  emulation keeps one 5 s slot for the whole editor, so with 16 clients each one gets a request every 80 s. NetSim gives each
+  client its own slot, counted in simulated time (`NetSim.PerClientStringLoadLimit = false` restores the shared slot).
 
 ### Carrying objects
 
